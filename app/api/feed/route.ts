@@ -13,7 +13,7 @@ const snapshot = (value: object, code = 200) => Response.json(value, { status: c
 export const POST = (request: Request) => withStore(async (store) => {
   const data = parseFeed(await request.json().catch(() => null));
   if (!data) return status(400);
-  if (!allowed(request)) return status(429);
+  if (!(await allowed(request, store, "feed"))) return status(429);
   const token = newToken();
   await store.createFeed(token, data);
   return snapshot({ token }, 201);

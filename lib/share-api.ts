@@ -1,6 +1,6 @@
 // 링크 주소로 부르는 API가 함께 쓰는 것
 import { randomBytes } from "node:crypto";
-import { allow } from "./rate-limit";
+import { TOTAL, visitor, warnNearFull, type Kind } from "./rate-limit";
 import { shareStore, type ShareStore } from "./share-server";
 import { TOKEN } from "./shared";
 
@@ -8,7 +8,11 @@ export type Context = { params: Promise<{ token: string }> };
 export const status = (code: number) => new Response(null, { status: code });
 export const newToken = () => randomBytes(16).toString("base64url");
 // Vercel은 x-forwarded-for를 접속한 쪽 주소로 덮어쓴다.
-export const allowed = (request: Request) => allow(request.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "local");
+export async function allowed(request: Request, store: ShareStore, kind: Kind): Promise<boolean> {
+  const made = await store.allow(visitor(request.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "local"), kind);
+  if (made !== null) warnNearFull(`하루 ${kind}`, made, TOTAL[kind]);
+  return made !== null;
+}
 
 export async function withStore(run: (store: ShareStore) => Promise<Response>) {
   const store = shareStore();

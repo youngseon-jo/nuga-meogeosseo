@@ -5,7 +5,7 @@ import { parseShared, TOKEN } from "@/lib/shared";
 export const POST = (request: Request, context: Context) => withToken(context, async (store, group) => {
   const data = parseShared(await request.json().catch(() => null));
   if (!data) return status(400);
-  if (!allowed(request)) return status(429);
+  if (!(await allowed(request, store, "gathering"))) return status(429);
   const token = newToken();
   await store.create(token, data, group);
   return Response.json({ token }, { status: 201 });

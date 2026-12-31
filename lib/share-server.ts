@@ -2,9 +2,12 @@
 import { neon } from "@neondatabase/serverless";
 import type { FeedData, FeedSnapshot } from "./feed";
 import type { GroupData, GroupSnapshot } from "./group";
+import { DAILY, HOURLY, TOTAL, warnNearFull, type Kind } from "./rate-limit";
 import type { SharedData, Snapshot } from "./shared";
 
 export type ShareStore = {
+  /** 만들어도 되면 기록하고 지난 하루에 만든 수를, 한도를 넘으면 null을 준다. */
+  allow(visitor: string, kind: Kind): Promise<number | null>;
   /** group을 주면 그 그룹의 모임으로 만든다. */
   create(token: string, data: SharedData, group?: string): Promise<void>;
   get(token: string): Promise<Snapshot | null>;
@@ -28,10 +31,19 @@ export type ShareStore = {
 type Row = Snapshot & { group?: string };
 type GroupRow = { version: number; data: GroupData };
 type FeedRow = { version: number; data: FeedData };
+type Made = { who: string; kind: Kind; at: number };
 
-export function memoryStore(rows = new Map<string, Row>(), groups = new Map<string, GroupRow>(), feeds = new Map<string, FeedRow>()): ShareStore {
+export function memoryStore(rows = new Map<string, Row>(), groups = new Map<string, GroupRow>(), feeds = new Map<string, FeedRow>(), made: Made[] = []): ShareStore {
   const inside = (group: string) => [...rows].filter(([, r]) => r.group === group);
   return {
+    async allow(who, kind) {
+      const now = Date.now(), within = (ms: number) => made.filter((m) => now - m.at < ms);
+      const day = within(86_400_000), count = day.filter((m) => m.kind === kind).length;
+      const mine = (list: Made[]) => list.filter((m) => m.who === who).length;
+      if (mine(day) >= DAILY || mine(within(3_600_000)) >= HOURLY || count >= TOTAL[kind]) return null;
+      made.splice(0, made.length, ...day, { who, kind, at: now });
+      return count + 1;
+    },
     async create(token, data, group) {
       if (group && (!groups.has(group) || inside(group).length >= MAX_IN_GROUP)) throw new Error("그룹에 넣을 수 없습니다.");
       rows.set(token, { version: 1, data, group });
@@ -102,6 +114,10 @@ const MAX_ROWS = 2000, MAX_GROUPS = 500, MAX_FEEDS = 500, MAX_IN_GROUP = 100;
 /** 표는 db/schema.sql에 있다. */
 export function postgresStore(query: Query): ShareStore {
   return {
+    async allow(who, kind) {
+      const [row] = await query("select allow_creation($1, $2, $3, $4, $5) as made", [who, kind, HOURLY, DAILY, TOTAL[kind]]);
+      return row.made as number | null;
+    },
     async create(token, data, group) {
       // 모임은 저절로 지우지 않는다. 누군가 마구 만들어 무료 용량을 채우지 않게 개수만 막는다.
       // shortcut: 2,000개가 차면 새 링크를 만들 수 없다(그때는 기기에만 저장). 가까워지면 늘리거나 빈 모임을 정리한다.
@@ -109,10 +125,11 @@ export function postgresStore(query: Query): ShareStore {
         `insert into gatherings (token, data, group_token) select $1::text, $2::text::jsonb, $3::text
          where (select count(*) from gatherings) < ${MAX_ROWS}
            and ($3::text is null or (exists (select 1 from groups where token = $3::text)
-             and (select count(*) from gatherings where group_token = $3::text) < ${MAX_IN_GROUP})) returning version`,
+             and (select count(*) from gatherings where group_token = $3::text) < ${MAX_IN_GROUP})) returning (select count(*)::int from gatherings) as before`,
         [token, JSON.stringify(data), group ?? null],
       );
       if (!rows.length) throw new Error("모임이 너무 많거나 그룹이 없습니다.");
+      warnNearFull("전체 gathering", (rows[0].before as number) + 1, MAX_ROWS);
     },
     async get(token) {
       const rows = await query("select version, data from gatherings where token = $1", [token]);
@@ -129,10 +146,11 @@ export function postgresStore(query: Query): ShareStore {
     async createGroup(token, data) {
       const rows = await query(
         `insert into groups (token, data) select $1::text, $2::text::jsonb
-         where (select count(*) from groups) < ${MAX_GROUPS} returning version`,
+         where (select count(*) from groups) < ${MAX_GROUPS} returning (select count(*)::int from groups) as before`,
         [token, JSON.stringify(data)],
       );
       if (!rows.length) throw new Error("그룹이 너무 많습니다.");
+      warnNearFull("전체 group", (rows[0].before as number) + 1, MAX_GROUPS);
     },
     async getGroup(token) {
       const [group] = await query("select version, data from groups where token = $1", [token]);
@@ -165,10 +183,11 @@ export function postgresStore(query: Query): ShareStore {
     async createFeed(token, data) {
       const rows = await query(
         `insert into feeds (token, data) select $1::text, $2::text::jsonb
-         where (select count(*) from feeds) < ${MAX_FEEDS} returning version`,
+         where (select count(*) from feeds) < ${MAX_FEEDS} returning (select count(*)::int from feeds) as before`,
         [token, JSON.stringify(data)],
       );
       if (!rows.length) throw new Error("피드가 너무 많습니다.");
+      warnNearFull("전체 feed", (rows[0].before as number) + 1, MAX_FEEDS);
     },
     async getFeed(token) {
       const [feed] = await query("select version, data from feeds where token = $1", [token]);
@@ -202,12 +221,12 @@ function neonStore(url: string): ShareStore {
   return postgresStore((text, params) => sql.query(text, params, { fetchOptions: { cache: "no-store", signal: AbortSignal.timeout(10_000) } }));
 }
 
-const memory = globalThis as { nugaRows?: Map<string, Row>; nugaGroups?: Map<string, GroupRow>; nugaFeeds?: Map<string, FeedRow> };
+const memory = globalThis as { nugaRows?: Map<string, Row>; nugaGroups?: Map<string, GroupRow>; nugaFeeds?: Map<string, FeedRow>; nugaMade?: Made[] };
 
 /** 저장할 곳이 없으면 null. 배포 환경에서는 메모리를 쓰지 않는다(서버가 바뀌면 내용이 사라진다). */
 export function shareStore(): ShareStore | null {
   const { DATABASE_URL: url, NODE_ENV, NUGA_SHARE_MEMORY } = process.env;
   if (url) return neonStore(url);
   if (NODE_ENV === "production" && NUGA_SHARE_MEMORY !== "1") return null;
-  return memoryStore((memory.nugaRows ??= new Map()), (memory.nugaGroups ??= new Map()), (memory.nugaFeeds ??= new Map()));
+  return memoryStore((memory.nugaRows ??= new Map()), (memory.nugaGroups ??= new Map()), (memory.nugaFeeds ??= new Map()), (memory.nugaMade ??= []));
 }

@@ -21,3 +21,30 @@ create table feeds (
   version integer not null default 1,
   updated_at timestamptz not null default now()
 );
+-- 링크를 만든 기록. 하루가 지나면 지운다. who는 접속 주소를 되돌릴 수 없게 바꾼 값이다.
+create table creations (
+  who text not null,
+  kind text not null check (kind in ('gathering', 'group', 'feed')),
+  made_at timestamptz not null default clock_timestamp()
+);
+-- 만들어도 되면 기록하고 지난 하루에 만든 수를, 한도를 넘으면 null을 준다.
+create function allow_creation(visitor text, what text, hourly integer, daily integer, total integer) returns integer
+language plpgsql as $$
+declare
+  made integer;
+begin
+  -- 확인과 기록 사이에 다른 요청이 끼어들지 못하게 한 줄로 세운다.
+  lock table creations in exclusive mode;
+  delete from creations where made_at <= clock_timestamp() - interval '24 hours';
+  if (select count(*) from creations where who = visitor) >= daily
+    or (select count(*) from creations where who = visitor and made_at > clock_timestamp() - interval '1 hour') >= hourly then
+    return null;
+  end if;
+  select count(*) into made from creations where kind = what;
+  if made >= total then
+    return null;
+  end if;
+  insert into creations (who, kind) values (visitor, what);
+  return made + 1;
+end
+$$;

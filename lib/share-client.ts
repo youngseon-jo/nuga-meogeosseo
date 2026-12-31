@@ -15,7 +15,7 @@ function snapshot(value: unknown): Snapshot {
 /** 링크를 만들지 못한 이유 */
 export const shareProblem = (e: unknown) => !(e instanceof ShareError) ? "링크를 만들지 못했어요. 연결을 확인하고 다시 눌러 주세요."
   : e.status === 503 ? "링크 만들기는 아직 준비 중이에요."
-  : e.status === 429 ? "링크를 너무 많이 만들었어요. 한 시간 뒤에 다시 눌러 주세요." : "링크를 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.";
+  : e.status === 429 ? "지금은 링크를 더 만들 수 없어요. 나중에 다시 눌러 주세요." : "링크를 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.";
 
 const body = (value: unknown) => ({ headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
 
